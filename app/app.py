@@ -6,7 +6,7 @@ import streamlit as st
 from docx import Document
 from pypdf import PdfReader
 
-from similarity_core import analyze_similarity, highlight_blocks
+from similarity_core import analyze_similarity, baseline_scores, highlight_blocks
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -138,6 +138,43 @@ def dataframe_to_excel(df: pd.DataFrame) -> bytes:
     return output.getvalue()
 
 
+def comparison_dataset() -> list[dict]:
+    source = "本项目拟建设高校项目申报书重复立项审查系统，围绕历史项目库、文本相似度计算、套壳风险识别和审核报告生成等功能，为学院竞赛管理提供辅助决策。"
+    reordered = "围绕历史项目库、文本相似度计算、套壳风险识别和审核报告生成等功能，本项目拟建设高校项目申报书重复立项审查系统，为学院竞赛管理提供辅助决策。"
+    stitched = "项目拟建设高校项目申报书重复立项审查系统，结合历史项目库和审核报告生成模块，面向学院竞赛管理提供辅助决策。系统同时加入学习过程评价和课堂反馈相关内容。"
+    rewritten = "该项目计划开发面向高校申报材料的重复立项审核工具，通过历史项目资料库、文本相似度分析、疑似套壳识别及报告输出，辅助学院开展竞赛项目管理。"
+    unrelated = "项目围绕校园宿舍能耗浪费问题，设计低成本能耗监测装置，采集用电、温湿度、光照和人员存在数据，为后勤部门提供节能管理建议。"
+    copied = source
+    return [
+        {"场景": "直接复制", "文本A": source, "文本B": copied, "真实标签": 1},
+        {"场景": "段落换序", "文本A": source, "文本B": reordered, "真实标签": 1},
+        {"场景": "拼接改写", "文本A": source, "文本B": stitched, "真实标签": 1},
+        {"场景": "轻度改写", "文本A": source, "文本B": rewritten, "真实标签": 1},
+        {"场景": "无关文本", "文本A": source, "文本B": unrelated, "真实标签": 0},
+        {"场景": "跨主题项目", "文本A": rewritten, "文本B": unrelated, "真实标签": 0},
+    ]
+
+
+def classification_metrics(rows: list[dict], method: str) -> dict:
+    tp = fp = tn = fn = 0
+    for row in rows:
+        predicted = 1 if row[method] >= row[f"{method}阈值"] else 0
+        actual = row["真实标签"]
+        if predicted and actual:
+            tp += 1
+        elif predicted and not actual:
+            fp += 1
+        elif not predicted and not actual:
+            tn += 1
+        else:
+            fn += 1
+    precision = tp / max(1, tp + fp)
+    recall = tp / max(1, tp + fn)
+    f1 = 2 * precision * recall / max(0.0001, precision + recall)
+    accuracy = (tp + tn) / max(1, tp + tn + fp + fn)
+    return {"方法": method, "准确率": accuracy, "精确率": precision, "召回率": recall, "F1": f1}
+
+
 def render_single_compare(min_block_len: int) -> None:
     if "input_text_a" not in st.session_state:
         st.session_state["input_text_a"] = SAMPLE_A
@@ -182,6 +219,12 @@ def render_library_review(min_block_len: int) -> None:
 
     col_a, col_b = st.columns([0.95, 1.05])
     with col_a:
+        st.markdown("**审查对象信息**")
+        meta_cols = st.columns(2)
+        project_name = meta_cols[0].text_input("项目名称", value="生成式人工智能支持下的高校学习过程评价系统")
+        college = meta_cols[1].text_input("学院", value="教育学院")
+        year = meta_cols[0].text_input("申报年份", value="2026")
+        category = meta_cols[1].text_input("项目类别", value="挑战杯/大创")
         uploaded_new = st.file_uploader(
             "上传新申报书/作业/论文", type=["txt", "docx", "pdf"], key="new_doc"
         )
@@ -240,8 +283,83 @@ def render_library_review(min_block_len: int) -> None:
 
     best_name = df.iloc[0]["材料名称"]
     best_item, best_result = next((item, result) for item, result in detail_results if item["name"] == best_name)
+    st.markdown("### 审核处理建议")
+    decision = st.radio("审核结论", ["人工复核", "退回修改", "通过"], horizontal=True)
+    opinion = st.text_area(
+        "审核意见",
+        value=f"{project_name} 与历史材料“{best_name}”存在较高相似风险，建议结合相似片段和项目实际创新点进行人工复核。",
+        height=110,
+    )
+    st.info(f"审查对象：{year} · {college} · {category} · {project_name}；建议处理：{decision}")
+    if opinion.strip():
+        best_result["report"] = best_result["report"] + "\n\n审核意见：\n" + opinion.strip()
     st.markdown("### 最高风险来源详情")
     render_result_detail(best_result, new_text, best_item["text"], best_item["name"], key_prefix="library")
+
+
+def render_algorithm_comparison(min_block_len: int) -> None:
+    st.subheader("算法对比实验")
+    st.caption("用于证明专利算法在段落换序、拼接改写、文本套壳场景下的识别优势。")
+
+    patent_threshold = st.slider("专利算法判定阈值", 0.30, 0.95, 0.58, 0.01)
+    baseline_threshold = st.slider("传统算法判定阈值", 0.30, 0.95, 0.55, 0.01)
+
+    rows = []
+    for sample in comparison_dataset():
+        patent = analyze_similarity(sample["文本A"], sample["文本B"], min_block_len=min_block_len)
+        base = baseline_scores(sample["文本A"], sample["文本B"])
+        rows.append(
+            {
+                "场景": sample["场景"],
+                "真实标签": sample["真实标签"],
+                "专利算法": patent["final_score"],
+                "专利算法阈值": patent_threshold,
+                "结构重组指数": patent["topology_dissipation"],
+                "内容重合度": patent["content_overlap"],
+                "编辑距离": base["编辑距离"],
+                "编辑距离阈值": baseline_threshold,
+                "TF-IDF": base["TF-IDF"],
+                "TF-IDF阈值": baseline_threshold,
+                "Jaccard": base["Jaccard"],
+                "Jaccard阈值": baseline_threshold,
+            }
+        )
+
+    df = pd.DataFrame(rows)
+    display = df.copy()
+    for col in ["专利算法", "结构重组指数", "内容重合度", "编辑距离", "TF-IDF", "Jaccard"]:
+        display[col] = display[col].map(percent)
+    st.markdown("### 测试样本结果")
+    st.dataframe(display[["场景", "真实标签", "专利算法", "结构重组指数", "编辑距离", "TF-IDF", "Jaccard"]], use_container_width=True, hide_index=True)
+
+    metric_rows = [
+        classification_metrics(rows, "专利算法"),
+        classification_metrics(rows, "编辑距离"),
+        classification_metrics(rows, "TF-IDF"),
+        classification_metrics(rows, "Jaccard"),
+    ]
+    metric_df = pd.DataFrame(metric_rows)
+    st.markdown("### 综合评价指标")
+    st.dataframe(
+        metric_df.assign(
+            准确率=metric_df["准确率"].map(percent),
+            精确率=metric_df["精确率"].map(percent),
+            召回率=metric_df["召回率"].map(percent),
+            F1=metric_df["F1"].map(percent),
+        ),
+        use_container_width=True,
+        hide_index=True,
+    )
+    st.bar_chart(metric_df, x="方法", y=["准确率", "召回率", "F1"], height=280)
+
+    st.download_button(
+        "下载算法对比实验 Excel",
+        data=dataframe_to_excel(df[["场景", "真实标签", "专利算法", "结构重组指数", "内容重合度", "编辑距离", "TF-IDF", "Jaccard"]]),
+        file_name="算法对比实验结果.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        use_container_width=True,
+        key="comparison_excel",
+    )
 
 
 def render_result_detail(
@@ -321,8 +439,10 @@ with st.sidebar:
         unsafe_allow_html=True,
     )
 
-tab_library, tab_single = st.tabs(["历史库审查", "双文本对比"])
+tab_library, tab_compare, tab_single = st.tabs(["历史库审查", "算法对比实验", "双文本对比"])
 with tab_library:
     render_library_review(min_block_len)
+with tab_compare:
+    render_algorithm_comparison(min_block_len)
 with tab_single:
     render_single_compare(min_block_len)

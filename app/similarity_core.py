@@ -182,6 +182,28 @@ def tfidf_similarity(a_text: str, b_text: str) -> float:
         return float(cosine_similarity(matrix[0], matrix[1])[0][0])
 
 
+def jaccard_similarity(a_text: str, b_text: str) -> float:
+    a_tokens = set(tokenize_for_tfidf(a_text).split())
+    b_tokens = set(tokenize_for_tfidf(b_text).split())
+    if not a_tokens or not b_tokens:
+        return 0.0
+    return len(a_tokens & b_tokens) / len(a_tokens | b_tokens)
+
+
+def baseline_scores(a_text: str, b_text: str) -> dict:
+    a_norm = normalize_text(a_text)
+    b_norm = normalize_text(b_text)
+    if not a_norm or not b_norm:
+        return {"编辑距离": 0.0, "TF-IDF": 0.0, "Jaccard": 0.0}
+    edit_distance = Levenshtein.distance(a_norm, b_norm)
+    edit_similarity = 1 - edit_distance / max(len(a_norm), len(b_norm), 1)
+    return {
+        "编辑距离": max(0.0, edit_similarity),
+        "TF-IDF": tfidf_similarity(a_norm, b_norm),
+        "Jaccard": jaccard_similarity(a_norm, b_norm),
+    }
+
+
 def risk_level(score: float, topology: float, content: float) -> tuple[str, str]:
     if score >= 0.82 or (content >= 0.75 and topology >= 0.35):
         return "高风险", "文本存在较高实质相似或明显块级重组迹象，建议人工复核。"
